@@ -1,0 +1,209 @@
+package;
+
+import hxd.Math;
+import hxd.Event;
+import hxd.Window;
+import h3d.Vector4;
+import h2d.Text;
+import hxd.Key;
+import hxd.System;
+// -------------------------
+// Define a Point class for 2D coordinates
+import math.Point;
+// Define a Rect class for a rectangle's position and dimensions
+import math.Rect;
+
+// -------------------------
+// Main class extending HaxeD's App class
+class Main extends hxd.App {
+	var light:h3d.scene.fwd.DirLight; // Directional light object
+	var player:h3d.scene.Object; // Player object
+	var playerPosition:Point; // Player's current position
+	var cameraHeight:Float; // Camera height from player
+	var cache:h3d.prim.ModelCache; // Model cache for storing loaded models
+	var isMoving:Bool = false; // Flag indicating if player is moving
+	var movementSpeed:Float = 0.0; // Current movement speed of player
+	var walkSpeed:Float = 0.04; // Base walking speed
+	var playerSpeed:Float; // Player's speed factor
+	var worldBounds:Rect; // World boundary rectangle
+	var walkingAnimation:h3d.anim.Animation; // Walking animation object
+	var cylinder:h3d.scene.Mesh; // Cylinder mesh for player
+	var circle:differ.shapes.Circle; // Circle shape for player collision
+	var obstacles:Array<differ.shapes.Polygon>; // Array of obstacles in the scene
+	var cameraModeText:Text; // Text object for displaying camera mode
+	var mouseSensitivity:Float = 0.003; // Mouse sensitivity for camera control
+	var yaw:Float = 0.0; // Yaw angle for camera orientation
+	var pitch:Float = 0.0; // Pitch angle for camera orientation
+
+	override function init() {
+		Window.getInstance().mouseMode = MouseMode.Relative((e) -> {
+			if (e.kind == hxd.EventKind.EMove) {
+				yaw += e.relX * mouseSensitivity;
+				pitch -= e.relY * mouseSensitivity;
+				pitch = Math.max(-Math.PI / 4, Math.min(Math.PI / 2, pitch));
+			}
+		}, true);
+		mouseSensitivity = 0.003;
+
+		// Setup directional light
+		light = new h3d.scene.fwd.DirLight(new h3d.Vector(0.3, -0.4, -0.9), s3d);
+		light.enableSpecular = true;
+		light.color.set(0.28, 0.28, 0.28);
+
+		// Initialize model cache and load player model
+		cache = new h3d.prim.ModelCache();
+		player = cache.loadModel(hxd.Res.Model);
+		player.scale(1 / 20);
+		player.rotate(0, 0, Math.PI / 2);
+		s3d.addChild(player);
+
+		playerPosition = new Point(player.x, player.y);
+
+		// Load walking animation
+		walkingAnimation = cache.loadAnimation(hxd.Res.Model);
+		worldBounds = new Rect(-10, -10, 20, 20);
+
+		// Create floor mesh and set its properties
+		var prim = new h3d.prim.Cube(worldBounds.width, worldBounds.height, 1.0);
+		prim.unindex();
+		prim.addNormals();
+		prim.addUVs();
+		var tex = hxd.Res.load("hxlogo.png").toImage().toTexture();
+		var mat = h3d.mat.Material.create(tex);
+		var floor = new h3d.scene.Mesh(prim, mat, s3d);
+		floor.material.color.setColor(0xFFB280);
+		floor.x = worldBounds.x;
+		floor.y = worldBounds.y;
+		floor.z = -1;
+
+		// Initialize obstacle array with boundary polygons and random cubes
+		obstacles = [];
+		obstacles.push(differ.shapes.Polygon.rectangle(worldBounds.x - 1, worldBounds.y - 1, worldBounds.width + 1, 1, false));
+		obstacles.push(differ.shapes.Polygon.rectangle(worldBounds.x + worldBounds.width, worldBounds.y - 1, 1, worldBounds.height + 1, false));
+		obstacles.push(differ.shapes.Polygon.rectangle(worldBounds.x, worldBounds.y + worldBounds.height, worldBounds.width + 1, 1, false));
+		obstacles.push(differ.shapes.Polygon.rectangle(worldBounds.x - 1, worldBounds.y, 1, worldBounds.height + 1, false));
+
+		var prim = new h3d.prim.Cylinder(12, 0.35, 0.1);
+		prim.addNormals();
+		cylinder = new h3d.scene.Mesh(prim, s3d);
+		cylinder.material.color.setColor(0x00ff00);
+		cylinder.material.receiveShadows = false;
+		cylinder.material.mainPass.culling = None;
+
+		circle = new differ.shapes.Circle(0, 0, 0.35);
+
+		// Create random cubes as obstacles
+		var prim = new h3d.prim.Cube(1.0, 1.0, 1.0);
+		prim.unindex();
+		prim.addNormals();
+		prim.addUVs();
+		for (i in 0...50) {
+			var cube = new h3d.scene.Mesh(prim, s3d);
+			cube.material.color.setColor(Std.int(Math.random() * 0xff0000));
+			cube.material.receiveShadows = false;
+			cube.material.shadows = false;
+			var scale = 0.3 + 0.7 * Math.random();
+			cube.scale(scale);
+			cube.x = worldBounds.x + Math.random() * (worldBounds.width - scale);
+			cube.y = worldBounds.y + Math.random() * (worldBounds.height - scale);
+			obstacles.push(differ.shapes.Polygon.square(cube.x, cube.y, scale, false));
+		}
+
+		// Perform initial collision check
+		collideWithObstacles();
+
+		cameraHeight = 5; // Set initial camera height
+		updateCamera(); // Update camera position and orientation
+
+		// Setup camera mode text display
+		cameraModeText = new Text(hxd.res.DefaultFont.get(), s2d);
+		cameraModeText.x = 0;
+		cameraModeText.y = 0;
+		cameraModeText.color = new Vector4(255, 255, 255, 255);
+		cameraModeText.scale(3);
+		cameraModeText.text = "First Person Camera";
+	}
+
+	override function update(dt:Float) {
+		// Determine player speed based on key input
+		playerSpeed = 0.0;
+		if (hxd.Key.isDown(hxd.Key.W))
+			playerSpeed += 1;
+		if (hxd.Key.isDown(hxd.Key.S))
+			playerSpeed -= 1;
+
+		// Adjust movement speed for running
+		var runningMultiplicator = if (Key.isDown(hxd.Key.SHIFT)) (playerSpeed < 0 ? 1.3 : 2.0) else 1.0;
+
+		// Move player based on current speed and direction
+		if (playerSpeed != 0) {
+			var forwardX = Math.cos(yaw) * playerSpeed * walkSpeed;
+			var forwardY = Math.sin(yaw) * playerSpeed * walkSpeed;
+			playerPosition.x += forwardX;
+			playerPosition.y += forwardY;
+			collideWithObstacles();
+
+			// Play walking animation if moving
+			if (movementSpeed != playerSpeed) {
+				if (playerSpeed > 0)
+					player.playAnimation(walkingAnimation).speed = runningMultiplicator;
+				movementSpeed = playerSpeed;
+			}
+
+			isMoving = true;
+		} else {
+			// Stop animation and reset movement state if not moving
+			if (isMoving)
+				player.stopAnimation();
+			movementSpeed = 0;
+			isMoving = false;
+		}
+
+		// Update player and camera orientation
+		player.setRotation(0, 0, yaw + Math.PI / 2);
+		updateCamera();
+
+		// Exit application if ESCAPE key is pressed
+		if (Key.isPressed(Key.ESCAPE)) {
+			System.exit();
+		}
+	}
+
+	// Function to handle collision detection with obstacles
+	inline function collideWithObstacles() {
+		circle.x = playerPosition.x;
+		circle.y = playerPosition.y;
+
+		for (i in 0...obstacles.length) {
+			var obstacle = obstacles[i];
+			var collideInfo = differ.Collision.shapeWithShape(circle, obstacle);
+			if (collideInfo != null) {
+				circle.x += collideInfo.separationX;
+				circle.y += collideInfo.separationY;
+			}
+		}
+
+		playerPosition.x = circle.x;
+		playerPosition.y = circle.y;
+		player.x = playerPosition.x;
+		player.y = playerPosition.y;
+		cylinder.x = playerPosition.x;
+		cylinder.y = playerPosition.y;
+	}
+
+	// Function to update camera position and orientation based on camera mode
+	inline function updateCamera() {
+		cameraHeight = 1.5;
+		var forwardX = Math.cos(yaw) * Math.cos(pitch);
+		var forwardY = Math.sin(yaw) * Math.cos(pitch);
+		var forwardZ = Math.sin(pitch);
+		s3d.camera.pos.set(playerPosition.x, playerPosition.y, cameraHeight);
+		s3d.camera.target.set(playerPosition.x + forwardX, playerPosition.y + forwardY, cameraHeight + forwardZ);
+	}
+
+	// Main entry point of the application
+	static function main() {
+		hxd.Res.initEmbed(); // Initialize embedded resources
+		new Main(); // Create an instance of Main
+	}
+}
